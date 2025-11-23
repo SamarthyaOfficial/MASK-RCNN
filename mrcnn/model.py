@@ -17,11 +17,34 @@ from collections import OrderedDict
 import multiprocessing
 import numpy as np
 import tensorflow as tf
-import keras
-import keras.backend as K
-import keras.layers as KL
-import keras.engine as KE
-import keras.models as KM
+# Small TF compatibility shims for TF2 / TF1 bridging
+if not hasattr(tf, 'log'):
+    tf.log = tf.math.log
+if not hasattr(tf, 'to_float'):
+    tf.to_float = tf.cast
+# Try to import standalone Keras first. If its API (e.g. `keras.engine`) is
+# incompatible (Keras 3 removed some submodules), fall back to
+# `tensorflow.keras` for compatibility with TF-Keras.
+try:
+    import keras
+    import keras.backend as K
+    import keras.layers as KL
+    import keras.engine as KE
+    import keras.models as KM
+except Exception:
+    from tensorflow import keras
+    K = keras.backend
+    KL = keras.layers
+    # Some environments don't expose a keras.engine namespace. Provide a
+    # lightweight compatibility object that exposes the Layer class used in
+    # this codebase.
+    try:
+        import keras.engine as KE  # type: ignore
+    except Exception:
+        class _KE:
+            Layer = KL.Layer
+        KE = _KE
+    KM = keras.models
 
 from mrcnn import utils
 
@@ -699,7 +722,7 @@ def refine_detections_graph(rois, probs, deltas, window, config):
     # Class IDs per ROI
     class_ids = tf.argmax(probs, axis=1, output_type=tf.int32)
     # Class probability of the top class of each ROI
-    indices = tf.stack([tf.range(probs.shape[0]), class_ids], axis=1)
+    indices = tf.stack([tf.range(tf.shape(probs)[0]), class_ids], axis=1)
     class_scores = tf.gather_nd(probs, indices)
     # Class-specific bounding box deltas
     deltas_specific = tf.gather_nd(deltas, indices)
@@ -717,8 +740,8 @@ def refine_detections_graph(rois, probs, deltas, window, config):
     # Filter out low confidence boxes
     if config.DETECTION_MIN_CONFIDENCE:
         conf_keep = tf.where(class_scores >= config.DETECTION_MIN_CONFIDENCE)[:, 0]
-        keep = tf.sets.set_intersection(tf.expand_dims(keep, 0),
-                                        tf.expand_dims(conf_keep, 0))
+        keep = tf.sets.intersection(tf.expand_dims(keep, 0),
+                         tf.expand_dims(conf_keep, 0))
         keep = tf.sparse_tensor_to_dense(keep)[0]
 
     # Apply per-class NMS
@@ -755,8 +778,8 @@ def refine_detections_graph(rois, probs, deltas, window, config):
     nms_keep = tf.reshape(nms_keep, [-1])
     nms_keep = tf.gather(nms_keep, tf.where(nms_keep > -1)[:, 0])
     # 4. Compute intersection between keep and nms_keep
-    keep = tf.sets.set_intersection(tf.expand_dims(keep, 0),
-                                    tf.expand_dims(nms_keep, 0))
+    keep = tf.sets.intersection(tf.expand_dims(keep, 0),
+                                tf.expand_dims(nms_keep, 0))
     keep = tf.sparse_tensor_to_dense(keep)[0]
     # Keep top detections
     roi_count = config.DETECTION_MAX_INSTANCES
@@ -2099,13 +2122,8 @@ class MaskRCNN():
         exclude: list of layer names to exclude
         """
         import h5py
-        # Conditional import to support versions of Keras before 2.2
-        # TODO: remove in about 6 months (end of 2018)
-        try:
-            from keras.engine import saving
-        except ImportError:
-            # Keras before 2.2 used the 'topology' namespace.
-            from keras.engine import topology as saving
+        # Note: we prefer to use the Keras model's native load_weights
+        # and only fall back to legacy `saving` helpers if needed.
 
         if exclude:
             by_name = True
@@ -2126,10 +2144,29 @@ class MaskRCNN():
         if exclude:
             layers = filter(lambda l: l.name not in exclude, layers)
 
-        if by_name:
-            saving.load_weights_from_hdf5_group_by_name(f, layers)
-        else:
-            saving.load_weights_from_hdf5_group(f, layers)
+        # Prefer Keras' native load_weights which handles TF-Keras and Keras3
+        try:
+            if by_name:
+                self.keras_model.load_weights(filepath, by_name=True)
+            else:
+                self.keras_model.load_weights(filepath)
+        except Exception:
+            # Fall back to older Keras saving utilities for compatibility
+            try:
+                from keras.engine import saving
+            except Exception:
+                try:
+                    from tensorflow.keras.engine import saving
+                except Exception:
+                    saving = None
+
+            if saving is None:
+                raise
+
+            if by_name:
+                saving.load_weights_from_hdf5_group_by_name(f, layers)
+            else:
+                saving.load_weights_from_hdf5_group(f, layers)
         if hasattr(f, 'close'):
             f.close()
 
